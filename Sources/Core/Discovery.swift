@@ -28,7 +28,7 @@ struct FoundPR: Codable, Equatable {
     }
 }
 
-/// What to look for. Bitbucket Cloud can only be asked per workspace and per repository.
+/// What to look for. Bitbucket Cloud has to be asked per workspace. The repositories are for workspaces that refuse.
 struct Search {
     var mine = true, reviews = true
     var workspaces: [String] = []
@@ -36,7 +36,12 @@ struct Search {
     /// Bitbucket Data Center only.
     var contextPath = ""
 }
-struct Findings { var mine: [FoundPR] = []; var reviews: [FoundPR] = [] }
+struct Findings {
+    var mine: [FoundPR] = []
+    var reviews: [FoundPR] = []
+    /// Bitbucket workspaces where reviews could only be asked for repository by repository.
+    var limited: Set<String> = []
+}
 
 /// Finds the user's pull requests on every connected server. It has its own file, which only the app uses.
 final class Discovery {
@@ -50,6 +55,8 @@ final class Discovery {
         var repos: [String] = []
         /// Servers whose reviews were read before. The first answer never notifies.
         var checked: Set<String> = []
+        /// Bitbucket workspaces to look in, also when nothing from them is in the list. Optional, because older files lack it.
+        var workspaces: Set<String>?
     }
     struct Problem: Codable, Equatable { var host: String; var text: String; var needsScope: Bool }
 
@@ -57,6 +64,7 @@ final class Discovery {
     private(set) var saved = Saved()
     private(set) var problems: [Problem] = []
     private(set) var checkedAt: Date?
+    private(set) var limited: Set<String> = []
 
     init(directory: URL) {
         file = directory.appendingPathComponent("found.json")
@@ -79,8 +87,21 @@ final class Discovery {
     func hide(_ keys: [String]) { change { $0.hidden.formUnion(keys) } }
     func unhide(_ keys: [String]) { change { $0.hidden.subtract(keys) } }
     /// Whatever is in the list now isn't offered again after the user takes it out.
-    func remember(_ keys: [String]) { if !saved.known.isSuperset(of: keys) { change { $0.known.formUnion(keys) } } }
-    func addRepo(_ repo: String) { change { if !$0.repos.contains(repo) { $0.repos.append(repo); $0.repos.sort() } } }
+    func remember(_ keys: [String]) {
+        let workspaces = Set(keys.compactMap(Self.workspace(ofKey:)))
+        if saved.known.isSuperset(of: keys), (saved.workspaces ?? []).isSuperset(of: workspaces) { return }
+        change { $0.known.formUnion(keys); $0.workspaces = ($0.workspaces ?? []).union(workspaces) }
+    }
+    /// The repository matters only if its workspace can't be asked as a whole.
+    func add(_ place: (workspace: String, repo: String?)) {
+        change {
+            $0.workspaces = ($0.workspaces ?? []).union([place.workspace])
+            if let repo = place.repo, !$0.repos.contains(repo) { $0.repos.append(repo); $0.repos.sort() }
+        }
+    }
+    func removeWorkspace(_ name: String) {
+        change { $0.workspaces?.remove(name); $0.repos.removeAll { $0.hasPrefix(name + "/") } }
+    }
     func removeRepo(_ repo: String) { change { $0.repos.removeAll { $0 == repo } } }
 
     private func change(_ body: (inout Saved) -> Void) {
@@ -91,6 +112,20 @@ final class Discovery {
         try? encoder.encode(saved).write(to: file, options: .atomic)
     }
 
+    static func workspace(ofKey key: String) -> String? {
+        let parts = key.split(separator: "/")
+        return parts.count > 2 && parts[0] == "bitbucket.org" ? parts[1].lowercased() : nil
+    }
+
+    /// A workspace, from its own link or name or from the link of one of its repositories.
+    static func place(in text: String) -> (workspace: String, repo: String?)? {
+        if let repo = repo(in: text), let name = repo.split(separator: "/").first { return (String(name), repo.hasSuffix("/workspace") ? nil : repo) }
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let found = try? NSRegularExpression(pattern: "^(?:(?:https?://)?(?:www\\.)?bitbucket\\.org/)?([a-z0-9_-]+)/?$")
+            .firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)), let name = Range(found.range(at: 1), in: clean) else { return nil }
+        return (String(clean[name]), nil)
+    }
+
     /// "workspace/repo" from a Bitbucket link, or typed like that.
     static func repo(in text: String) -> String? {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -98,7 +133,7 @@ final class Discovery {
         for pattern in ["^(?:https?://)?(?:www\\.)?bitbucket\\.org/\(part)/\(part)(?:[/?#].*)?$", "^\(part)/\(part)$"] {
             guard let found = try? NSRegularExpression(pattern: pattern).firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
                   let a = Range(found.range(at: 1), in: clean), let b = Range(found.range(at: 2), in: clean) else { continue }
-            if clean[a] == "bitbucket.org" { return nil }
+            if clean[a].contains(".") { return nil }   // another website, not a workspace
             return "\(clean[a])/\(clean[b].hasSuffix(".git") ? String(clean[b].dropLast(4)) : String(clean[b]))"
         }
         return nil
@@ -106,23 +141,31 @@ final class Discovery {
 
     // MARK: Looking
 
-    /// Every repository in the list, and the ones added in Settings.
+    /// Every workspace and repository in the list, and the ones added in Settings.
     func search(for state: AppState, host: String, mine: Bool, reviews: Bool) -> Search {
         let here = state.prs.filter { $0.host == host }
         let repos = host == "bitbucket.org" ? Set(here.map { $0.repo.lowercased() }).union(saved.repos).sorted() : []
-        return Search(mine: mine, reviews: reviews, workspaces: Set(repos.compactMap { $0.split(separator: "/").first.map(String.init) }).sorted(),
+        let workspaces = Set(repos.compactMap { $0.split(separator: "/").first.map(String.init) }).union(host == "bitbucket.org" ? saved.workspaces ?? [] : [])
+        return Search(mine: mine, reviews: reviews, workspaces: workspaces.sorted(),
                       repos: repos, contextPath: here.first.flatMap { PRLink.find(in: $0.url).first?.contextPath } ?? "")
     }
 
-    /// Every 10 minutes. With more than 50 Bitbucket repositories less often, to stay under 300 requests an hour.
-    static func interval(for searches: [Search]) -> TimeInterval {
-        max(600, Double(searches.map { $0.repos.count + $0.workspaces.count }.max() ?? 0) * 3600 / 300)
+    static let usualInterval: TimeInterval = 300
+
+    /// As often as the user wants. When repositories have to be asked one by one it can be less often, to stay under 300
+    /// requests an hour and leave the rest of Bitbucket's limit for the pull requests in the list.
+    func interval(for searches: [Search], wanted: TimeInterval) -> TimeInterval {
+        let requests = searches.map { search in
+            1 + search.workspaces.count * 2 + search.repos.filter { limited.contains(String($0.split(separator: "/").first ?? "")) }.count
+        }
+        return max(60, wanted, Double(requests.max() ?? 0) * 3600 / 300)
     }
 
     /// Takes in the answers and returns the pull requests that newly ask for a review.
     /// A server that couldn't be reached keeps what was found before. Servers that aren't in `results` are forgotten.
     func take(_ results: [String: Result<Findings, ServiceError>], services: [String: Service], tracked: Set<String>, reviewsOn: Bool) -> [FoundPR] {
         var asked: [FoundPR] = []
+        if case .success(let found)? = results["bitbucket.org"] { limited = found.limited }
         change { s in
             s.mine.removeAll { results[$0.host] == nil }
             s.reviews.removeAll { results[$0.host] == nil }

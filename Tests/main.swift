@@ -509,6 +509,8 @@ expect(try await tryMerge(), .accepted, "GitHub: joins the merge queue"); expect
 try await set(["GQL enqueue": ["data": NSNull(), "errors": [["type": "UNPROCESSABLE", "message": "Pull request is already in the queue"]]]]); expect(try await tryMerge(), .stopped("GitHub didn't merge it: Pull request is already in the queue"), "GitHub: queue refusal")
 
 // MARK: Finding pull requests
+// In functions of their own, because the compiler needs too much memory for one that is this long.
+@MainActor func testFinding() async throws {
 try store.edit { $0 = AppState() }
 let W = "/2.0/workspaces/acme/pullrequests/%7Bme%7D"
 func listed(_ repo: String, _ n: Int, _ title: String, by: String = "Dana", created: String = "2026-01-02T10:00:00.123456+00:00", _ more: [String: Any] = [:]) -> [String: Any] {
@@ -525,6 +527,54 @@ expect(hits.reviews.map(\.title), ["Look at this", "Sent back"], "Bitbucket revi
 let asked2 = JSONValue(data: try await URLSession.shared.data(from: URL(string: base + "/dump")!).0)
 expect(asked2["query /2.0/repositories/acme/api/pullrequests"].string?.removingPercentEncoding, "q=state=\"OPEN\" AND reviewers.uuid=\"{me}\"&fields=+values.participants&pagelen=50&page=1", "only open ones that ask for me")
 expect(asked2["query " + W].string, "state=OPEN&pagelen=50&page=1", "only my open ones")
+expect(hits.limited, ["acme"], "one by one when the workspace can't be asked")
+
+// The whole workspace in one request
+func dump() async throws -> JSONValue { JSONValue(data: try await URLSession.shared.data(from: URL(string: base + "/dump")!).0) }
+let IW = "/internal/workspaces/acme/pullrequests", API = "/2.0/repositories/acme/api/pullrequests"
+let one = try await dump()["count " + API].int
+func reviewer(_ who: String, _ role: String) -> [String: Any] { let user: [String: Any] = ["uuid": who]; let person: [String: Any] = ["user": user, "role": role]; return ["participants": [person]] }
+let asDraft: [String: Any] = part().merging(["draft": true] as [String: Any]) { $1 }
+let asMerged: [String: Any] = part().merging(["state": "MERGED"] as [String: Any]) { $1 }
+var inWorkspace: [[String: Any]] = [listed("tools", 21, "In a repo nobody added", part())]
+inWorkspace.append(listed("api", 12, "Approved by me", part(approved: true)))
+inWorkspace.append(listed("api", 13, "Sent back", part("changes_requested")))
+inWorkspace.append(listed("api", 14, "Draft", asDraft))
+inWorkspace.append(listed("api", 16, "Somebody else's", reviewer("{other}", "REVIEWER")))
+inWorkspace.append(listed("api", 17, "I only commented", reviewer("{me}", "PARTICIPANT")))
+inWorkspace.append(listed("api", 18, "Merged", asMerged))
+inWorkspace.append(listed("api", 19, "Approved, but not said"))
+inWorkspace.append(listed("api", 20, "Waiting, but not said"))
+var answers: [String: Any] = [:]
+answers[IW] = ["values": inWorkspace] as [String: Any]
+answers["\(API)/19"] = listed("api", 19, "Approved, but not said", part(approved: true))
+answers["\(API)/20"] = listed("api", 20, "Waiting, but not said", part())
+try await set(answers)
+hits = try await client.discover(.bitbucket, host: "bitbucket.org", search: look2)
+expect(hits.reviews.map(\.title), ["In a repo nobody added", "Sent back", "Waiting, but not said"], "reviews of a whole workspace"); expect(hits.limited, [], "nothing left out")
+let seen19 = try await dump()
+expect(seen19["count " + API].int, one, "repositories are not asked one by one"); expect(seen19["count " + IW].int, 2, "one request, after the refused one before")
+expect(seen19["query " + IW].string?.removingPercentEncoding, "q=state=\"OPEN\" AND reviewers.uuid=\"{me}\"&fields=+values.participants&pagelen=50&page=1", "the workspace query")
+let lastPage = "\(IW)?q=state%3D%22OPEN%22%20AND%20reviewers.uuid%3D%22%7Bme%7D%22&fields=%2Bvalues.participants&pagelen=50&page=2"
+let fifty: [[String: Any]] = (1...50).map { (n: Int) -> [String: Any] in listed("api", n, "P", part()) }
+answers = [:]
+answers[IW] = ["values": fifty] as [String: Any]
+answers[lastPage] = ["values": [listed("api", 99, "Last", part())]] as [String: Any]
+try await set(answers)
+expect(try await client.discover(.bitbucket, host: "bitbucket.org", search: look2).reviews.count, 51, "more than one page")
+let refusals: [(String, [String: Any])] = [("gone", ["_code": 404]), ("forbidden", ["_code": 403]), ("token refused", ["_code": 401]), ("broken", ["_code": 500]), ("filter refused", ["_code": 400]),
+                       ("another shape", ["items": [Any]()]), ("no links", ["values": [["title": "x"]]])]
+for (what, answer) in refusals {
+    try await set([IW: answer]); hits = try await client.discover(.bitbucket, host: "bitbucket.org", search: look2)
+    expect(hits.reviews.map(\.title), ["Look at this", "Sent back"], "falls back: " + what); expect(hits.limited, ["acme"], "and says so: " + what)
+}
+try await set([IW: ["_code": 429, "_headers": ["Retry-After": "900"]]])
+do { _ = try await client.discover(.bitbucket, host: "bitbucket.org", search: look2); expect(true, false, "a limit is an error") }
+catch let e as ServiceError { if case .rateLimited(let wait) = e { expect(wait, 900, "a limit is respected, not worked around") } else { expect(true, false, "a limit is a limit") } }
+try await set([IW: ["values": [Any]()]])
+_ = try await client.discover(.bitbucket, host: "bitbucket.org", search: Search(reviews: false, workspaces: ["acme"], repos: ["acme/api"])); let later = try await dump()["count " + IW].int
+_ = try await client.discover(.bitbucket, host: "bitbucket.org", search: Search(reviews: false, workspaces: ["acme"], repos: ["acme/api"])); expect(try await dump()["count " + IW].int, later, "not asked when reviews are off")
+
 try await set(["/2.0/user": ["_code": 403]])
 do { _ = try await client.discover(.bitbucket, host: "bitbucket.org", search: look2); expect(true, false, "missing scope is an error") }
 catch let e as ServiceError { expect(e.message(.bitbucket), "To find your pull requests, the token also needs read:user:bitbucket", "missing scope is named") }
@@ -546,8 +596,11 @@ expect(hits.mine.map(\.title), ["Mine"], "GitHub: mine, and only links to the se
 expect(hits.reviews[0].since, Date(timeIntervalSince1970: 1767434400), "GitHub: waits since it was asked")
 let searched = JSONValue(data: try await URLSession.shared.data(from: URL(string: base + "/dump")!).0)["searched"]
 expect(searched["asked"].string, "is:pr is:open archived:false draft:false review-requested:@me", "GitHub search"); expect(searched["mine"].string, "is:pr is:open archived:false author:@me", "GitHub search for mine")
+}
+try await testFinding()
 
-// What is kept between looks
+// MARK: What is kept between looks
+@MainActor func testKept() async throws {
 let finds = Discovery(directory: dir), github = ["github.com": Service.github]
 func f(_ n: Int, changes: Bool = false) -> FoundPR { FoundPR(link: "https://github.com/acme/web/pull/\(n)", host: "github.com", title: "T\(n)", author: "Dana", since: Date(timeIntervalSince1970: Double(n)), changesAsked: changes)! }
 func take(_ mine: [FoundPR], _ reviews: [FoundPR] = [], tracked: [FoundPR] = []) -> [Int] {
@@ -567,9 +620,29 @@ _ = finds.take([:], services: [:], tracked: [], reviewsOn: true); expect(finds.s
 expect(Discovery.events(for: [f(8)]), [ChangeEvent(key: "github.com/acme/web/pull/8", url: "https://github.com/acme/web/pull/8", title: "Review requested", subtitle: "web #8", body: "T8\nBy Dana")], "review event")
 expect(Discovery.events(for: (1...5).map { f($0) }).map(\.title), ["5 pull requests need your review"], "many at once are one notification")
 expect(["https://bitbucket.org/Acme/Gateway/src/main/", "acme/gateway", "https://bitbucket.org/acme/gateway.git", "bitbucket.org/acme", "https://github.com/a/b", "hello"].map { Discovery.repo(in: $0) }, ["acme/gateway", "acme/gateway", "acme/gateway", nil, nil, nil], "repository links")
-finds.addRepo("other/tools"); var some = AppState(); _ = some.add(PRLink.find(in: "https://bitbucket.org/Acme/api/pull-requests/1 https://bitbucket.org/Acme/api/pull-requests/2 https://github.com/a/b/pull/1"), groupID: nil)
+finds.add(Discovery.place(in: "https://bitbucket.org/other/tools/src")!); var some = AppState(); _ = some.add(PRLink.find(in: "https://bitbucket.org/Acme/api/pull-requests/1 https://bitbucket.org/Acme/api/pull-requests/2 https://github.com/a/b/pull/1"), groupID: nil)
 let plan = finds.search(for: some, host: "bitbucket.org", mine: true, reviews: true); expect(plan.repos, ["acme/api", "other/tools"], "which repositories"); expect(plan.workspaces, ["acme", "other"], "which workspaces")
-expect([Discovery.interval(for: [plan]), Discovery.interval(for: [Search(repos: (1...100).map { "a/\($0)" })])], [600, 1200], "how often it looks")
+let big = [Search(workspaces: ["a"], repos: (1...97).map { "a/\($0)" })]
+expect([finds.interval(for: [plan], wanted: 300), finds.interval(for: big, wanted: 60), finds.interval(for: [plan], wanted: 5)], [300, 60, 60], "as often as wanted")
+_ = finds.take(["bitbucket.org": .success(Findings(limited: ["a"]))], services: [:], tracked: [], reviewsOn: true)
+expect([finds.interval(for: big, wanted: 60), finds.interval(for: big, wanted: 1800)], [1200, 1800], "less often when repositories are asked one by one")
+_ = finds.take(["bitbucket.org": .failure(.offline)], services: [:], tracked: [], reviewsOn: true); expect(finds.limited, ["a"], "remembers that while offline")
+_ = finds.take(["bitbucket.org": .success(Findings())], services: [:], tracked: [], reviewsOn: true); expect(finds.limited, [], "until the workspace answers again")
+finds.remember(["bitbucket.org/acme/api/pull-requests/1", "github.com/x/y/pull/1", "git.corp.io/projects/ops/repos/deploy/pull-requests/1"])
+expect(finds.search(for: AppState(), host: "bitbucket.org", mine: true, reviews: true).workspaces, ["acme", "other"], "workspaces are kept when the list is empty")
+expect(finds.search(for: AppState(), host: "github.com", mine: true, reviews: true).workspaces, [], "only for Bitbucket")
+finds.removeWorkspace("other"); expect(finds.saved.repos, [], "removed with its repositories"); expect(Discovery(directory: dir).saved.workspaces, ["acme"], "and kept on disk")
+func placed(_ text: String) -> String { Discovery.place(in: text).map { $0.workspace + " " + ($0.repo ?? "-") } ?? "none" }
+let typed: [String] = ["https://bitbucket.org/Acme/", "acme", "https://bitbucket.org/acme/workspace/overview", "https://bitbucket.org/acme/api/pull-requests/3", "https://github.com/a/b", "two words", "github.com/acme"]
+let places: [String] = ["acme -", "acme -", "acme -", "acme acme/api", "none", "none", "none"]
+expect(typed.map(placed), places, "workspace links")
+do {   // a file from version 1.8 has no workspaces
+    let old = dir.appendingPathComponent("old"); try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+    try Data(#"{"mine":[],"reviews":[],"known":["k"],"hidden":["h"],"repos":["acme/api"],"checked":["bitbucket.org"]}"#.utf8).write(to: old.appendingPathComponent("found.json"))
+    expect(Discovery(directory: old).saved.known, ["k"], "reads what version 1.8 saved")
+}
+}
+try await testKept()
 
 // MARK: Merge order
 try store.edit { $0 = AppState() }

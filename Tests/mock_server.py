@@ -38,6 +38,7 @@ class H(BaseHTTPRequestHandler):
         if p == "/dump": return self.out(200, R)
         want = "Bearer dc" if p.startswith("/rest/") else CLOUD
         if self.headers.get("Authorization") != want: return self.out(401, {})
+        R["count " + p] = R.get("count " + p, 0) + 1
         if "?" in self.path: R["query " + p] = self.path.split("?", 1)[1]
         r = R.get(self.path, R.get(p))
         if r is None: return self.out(404, {})

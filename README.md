@@ -104,11 +104,15 @@ Rebuilding the app can make macOS ask once for Keychain access. Choose Always Al
 - **To review** lists open pull requests that ask for your review, the longest waiting first. After you ask for changes, one
   moves to "Waiting for the author", and it comes back when your review is asked for again.
 - **On GitHub** this covers everything your token can see, including requests to your teams.
-- **On Bitbucket Cloud** your own are found in the workspaces of the repositories in your list. Reviews can only be asked
-  for one repository at a time: pr2bar checks the ones in your list, and any you add in Settings.
+- **On Bitbucket Cloud** this covers all repositories you can see in your workspaces. pr2bar learns a workspace from the
+  pull requests in your list, and you can add others in Settings.
 
-pr2bar looks every 10 minutes, and when you click Check now. With more than about 50 Bitbucket repositories it looks less
-often.
+pr2bar looks every 5 minutes, and when you click Check now. You can change that in Settings under "Check for reviews
+every". If Bitbucket or GitHub says its request limit is reached, pr2bar waits as long as it's told to.
+
+Bitbucket has no documented way to ask for all your reviews at once. pr2bar uses the request that Bitbucket's own website
+uses, which may change without notice. If it stops working, pr2bar checks single repositories instead: the ones in your
+list and any you add in Settings. It then looks less often if there are many.
 
 ### Merge order
 

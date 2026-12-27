@@ -496,7 +496,8 @@ function reviewList() {
   for (const x of model.findProblems || []) out.push(h("div", { class: "note", style: "margin:2px 10px 8px" }, h("span", {}, x.needsScope ? "To find Bitbucket reviews, your token needs one more permission: read:user:bitbucket." : `${x.text}. Showing what was found before.`), x.needsScope && scopeLink(x)));
   if (waiting.length) out.push(h("div", { class: "group loose" }, waiting.map(row)));
   else if (!out.length || author.length) out.push(h("div", { class: "empty" }, h("b", {}, "Nothing to review"),
-    model.connections.some(c => c.host === "bitbucket.org" && c.connected) && h("span", {}, "On Bitbucket, pr2bar checks the repositories in your list. ", h("button", { class: "link", onclick: showSettings }, "Add more"))));
+    onBitbucket() && !model.workspaces?.length ? h("span", {}, "pr2bar doesn't know your Bitbucket workspace yet. ", h("button", { class: "link", onclick: showSettings }, "Add it"))
+      : model.workspaces?.some(w => w.limited) && h("span", {}, "On Bitbucket, pr2bar could only check the repositories in your list. ", h("button", { class: "link", onclick: showSettings }, "Add more"))));
   if (author.length) out.push(h("div", { class: "group loose" }, h("div", { class: "ghead" },
     h("button", { class: "chev" + (authorOpen ? " open" : ""), "aria-expanded": String(authorOpen), "aria-label": "Waiting for the author", onclick: () => { authorOpen = !authorOpen; render(); } }, I.chev()),
     h("span", { class: "name" }, "Waiting for the author"), h("span", { class: "count" }, String(author.length))), authorOpen && author.map(row)));
@@ -663,11 +664,12 @@ function renderGuide() {
 }
 const blockedNote = () => h("p", {}, "macOS is blocking notifications for this app. ", h("button", { class: "link", onclick: () => send("openNotificationSettings") }, "Open System Settings"));
 
+const onBitbucket = () => model.connections.some(c => c.host === "bitbucket.org" && c.connected);
 function findSettings() {
   const f = model.find || {}, flip = (label, name, key) => h("label", { class: "opt" }, h("span", {}, label), h("input", { type: "checkbox", checked: !!f[key], onchange: e => send("setFind", { name, on: e.target.checked }) }));
-  const scope = model.findProblems?.find(x => x.needsScope);
-  const field = h("input", { class: "in", style: "margin:6px 0 0", placeholder: "Paste a repository link", "aria-label": "Bitbucket repository link",
-    onkeydown: e => { if (e.key === "Enter" && field.value.trim()) { const text = field.value; field.blur(); send("addRepo", { text }); } } });
+  const scope = model.findProblems?.find(x => x.needsScope), spaces = model.workspaces || [], limited = spaces.filter(w => w.limited);
+  const field = h("input", { class: "in", style: "margin:6px 0 0", placeholder: "Paste a workspace or repository link", "aria-label": "Bitbucket workspace or repository link",
+    onkeydown: e => { if (e.key === "Enter" && field.value.trim()) { const text = field.value; field.blur(); send("addPlace", { text }); } } });
   return [h("div", { class: "sec" }, h("h2", {}, "Your pull requests"), h("p", {}, "pr2bar looks for open ones you created."),
       scope && h("div", { class: "err", role: "alert" }, scope.text + ". "),
       flip("Find my pull requests", "findMine", "mine"),
@@ -675,10 +677,14 @@ function findSettings() {
         h("option", { value: "ask", selected: !f.add }, "Ask me first"), h("option", { value: "add", selected: !!f.add }, "Add it")))),
     h("div", { class: "sec" }, h("h2", {}, "To review"), h("p", {}, "Open pull requests that ask for your review and don't have it yet."),
       flip("Show what's waiting for my review", "reviews", "reviews"),
-      f.reviews && [flip("Notify me when someone asks", "reviewNotify", "notify"), flip("Add them to the number in the menu bar", "reviewCount", "count")]),
-    (f.mine || f.reviews) && model.connections.some(c => c.host === "bitbucket.org" && c.connected) && h("div", { class: "sec" }, h("h2", {}, "Bitbucket repositories to check"),
-      h("p", {}, "Bitbucket can only be asked for reviews one repository at a time. Repositories in your list are checked already."),
-      (model.repos || []).map(r => h("div", { class: "opt", style: "min-height:24px" }, h("span", {}, r), iconButton(I.close, `Remove ${r}`, () => send("removeRepo", { id: r })))), field)].filter(Boolean);
+      f.reviews && [flip("Notify me when someone asks", "reviewNotify", "notify"), flip("Add them to the number in the menu bar", "reviewCount", "count"),
+        h("label", { class: "opt" }, h("span", {}, "Check for reviews every"), h("select", { onchange: e => send("setFindInterval", { seconds: +e.target.value }) },
+          [[60, "1 minute"], [120, "2 minutes"], [300, "5 minutes"], [600, "10 minutes"], [1800, "30 minutes"]].map(([v, t]) => h("option", { value: v, selected: v === f.seconds }, t))))]),
+    (f.mine || f.reviews) && onBitbucket() && h("div", { class: "sec" }, h("h2", {}, "Bitbucket workspaces"),
+      h("p", {}, "pr2bar looks in all repositories of these workspaces. The ones in your list are added by themselves."),
+      spaces.map(w => h("div", { class: "opt", style: "min-height:24px" }, h("span", {}, w.name), !w.fixed && iconButton(I.close, `Remove ${w.name}`, () => send("removeWorkspace", { id: w.name })))),
+      limited.length > 0 && f.reviews && h("p", { style: "margin-top:6px" }, `Bitbucket didn't answer for all of ${and(limited.map(w => w.name))}, so reviews are checked only in the repositories in your list and these. Paste a repository link to add one.`),
+      limited.length > 0 && f.reviews && (model.repos || []).filter(r => limited.some(w => r.startsWith(w.name + "/"))).map(r => h("div", { class: "opt", style: "min-height:24px" }, h("span", {}, r), iconButton(I.close, `Remove ${r}`, () => send("removeRepo", { id: r })))), field)].filter(Boolean);
 }
 function renderSettings() {
   if (page === "guide") return renderGuide();
@@ -691,7 +697,7 @@ function renderSettings() {
       h("p", {}, "Let them add, move and remove pull requests here. Each file is backed up before it changes."),
       agentList(), h("p", { style: "margin:10px 0 0" }, "For another tool, set it up by hand:"), otherAgents()),
     h("div", { class: "sec" }, h("h2", {}, "Preferences"),
-      h("label", { class: "opt" }, h("span", {}, "Check every"), h("select", { onchange: e => send("setInterval", { seconds: +e.target.value }) },
+      h("label", { class: "opt" }, h("span", {}, "Check my list every"), h("select", { onchange: e => send("setInterval", { seconds: +e.target.value }) },
         [[60, "1 minute"], [120, "2 minutes"], [300, "5 minutes"], [900, "15 minutes"]].map(([v, t]) => h("option", { value: v, selected: v === st.intervalSeconds }, t)))),
       toggle("Notify me when a status changes", st.notifications, "setNotifications"),
       model.notificationsBlocked && st.notifications && blockedNote(),

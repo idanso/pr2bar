@@ -79,15 +79,56 @@ extension PRClient {
             }
         }
         if search.reviews {
-            let query = escape("state=\"OPEN\" AND reviewers.uuid=\"\(me)\"")
-            for repo in search.repos {
-                let path = repo.split(separator: "/").map { escape(String($0)) }.joined(separator: "/")
-                for pr in try await pages(root + "/repositories/\(path)/pullrequests?q=\(query)&fields=%2Bvalues.participants") {
-                    let mine = pr["participants"].array.first { $0["user"]["uuid"].string == me }
-                    if pr["draft"].bool == true || pr["author"]["uuid"].string == me || mine?["approved"].bool == true { continue }
-                    if let pr = found(pr, changesAsked: mine?["state"].string == "changes_requested") { out.reviews.append(pr) }
+            let ask = "/pullrequests?q=" + escape("state=\"OPEN\" AND reviewers.uuid=\"\(me)\"") + "&fields=%2Bvalues.participants"
+            func add(_ pr: JSONValue) {
+                let mine = pr["participants"].array.first { $0["user"]["uuid"].string == me }
+                if pr["draft"].bool == true || pr["author"]["uuid"].string == me || mine?["approved"].bool == true { return }
+                if let pr = found(pr, changesAsked: mine?["state"].string == "changes_requested") { out.reviews.append(pr) }
+            }
+            for workspace in search.workspaces {
+                if let all = try await cloudReviews(workspace, ask: ask, me: me) { all.forEach(add); continue }
+                out.limited.insert(workspace)
+                for repo in search.repos where repo.hasPrefix(workspace + "/") {
+                    let path = repo.split(separator: "/").map { escape(String($0)) }.joined(separator: "/")
+                    try await pages(root + "/repositories/\(path)" + ask).forEach(add)
                 }
             }
+        }
+        return out
+    }
+
+    /// Everything in a workspace that asks for the user's review, in one request.
+    /// Bitbucket's own website uses this address, but it isn't documented and may change. nil means that it didn't
+    /// give a usable answer, and the repositories have to be asked one by one.
+    private func cloudReviews(_ workspace: String, ask: String, me: String) async throws -> [JSONValue]? {
+        let host = "bitbucket.org", api = baseOverride ?? "https://api.bitbucket.org"
+        var all: [JSONValue] = []
+        do {
+            for page in 1...4 {
+                let answer = try await get(api + "/internal/workspaces/\(escape(workspace))" + ask + "&pagelen=50&page=\(page)", host: host)
+                guard answer["values"].exists else { return nil }
+                let part = answer["values"].array
+                all += part
+                if part.count < 50 { break }
+            }
+        } catch let error as ServiceError {
+            switch error {
+            case .rateLimited, .offline: throw error
+            default: return nil   // also a refused token, which worked a moment ago for the documented addresses
+            }
+        }
+        var out: [JSONValue] = []
+        for var pr in all {
+            guard let link = PRLink.find(in: pr["links"]["html"]["href"].string ?? "").first else { return nil }
+            if !pr["participants"].exists {   // who approved is needed to know whether it still waits
+                let path = "/2.0/repositories/\(escape(link.project))/\(escape(link.slug))/pullrequests/\(link.number)"
+                guard let full = try await optional(api + path, host: host) else { continue }
+                pr = full
+            }
+            // Never trust an undocumented filter blindly: it has to be open and ask for this user.
+            guard pr["state"].string ?? "OPEN" == "OPEN",
+                  pr["participants"].array.contains(where: { $0["user"]["uuid"].string == me && $0["role"].string ?? "REVIEWER" == "REVIEWER" }) else { continue }
+            out.append(pr)
         }
         return out
     }

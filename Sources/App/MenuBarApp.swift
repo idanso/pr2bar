@@ -62,11 +62,14 @@ private struct PageModel: Encodable {
     var found: [FoundPR]
     var reviews: [FoundPR]
     var find: Find
+    var workspaces: [Workspace]
     var repos: [String]
     var findProblems: [Discovery.Problem]
     var scopeNote: Bool
 
-    struct Find: Encodable { var mine: Bool; var add: Bool; var reviews: Bool; var notify: Bool; var count: Bool }
+    struct Find: Encodable { var mine: Bool; var add: Bool; var reviews: Bool; var notify: Bool; var count: Bool; var seconds: Int }
+    /// `fixed` ones are in use by the list. In `limited` ones only single repositories can be asked for reviews.
+    struct Workspace: Encodable { var name: String; var fixed: Bool; var limited: Bool }
     struct Update: Encodable { var version: String; var installable: Bool; var installing: Bool; var problem: String? }
 }
 
@@ -94,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, WKS
     private var finding = false
     private var findAgain = false
     private var nextFind = Date.distantPast
+    private var findPaused: [String: Date] = [:]    // servers whose request limit was reached
     private var notificationsBlocked = false
     private var watcher: DispatchSourceFileSystemObject?
 
@@ -292,8 +296,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, WKS
                                            update: release.map { .init(version: $0.version, installable: builtHere, installing: updater != nil, problem: updateProblem) },
                                            checkForUpdates: checkForUpdates, found: preference("findMine") ? discovery.new : [], reviews: discovery.reviews,
                                            find: .init(mine: preference("findMine"), add: preference("addFound"), reviews: preference("reviews"),
-                                                       notify: preference("reviewNotify"), count: preference("reviewCount")),
-                                           repos: discovery.saved.repos, findProblems: discovery.problems,
+                                                       notify: preference("reviewNotify"), count: preference("reviewCount"), seconds: Int(findEvery)),
+                                           workspaces: workspaces(s), repos: discovery.saved.repos, findProblems: discovery.problems,
                                            scopeNote: !UserDefaults.standard.bool(forKey: "scopeNoteOff"))) + ")")
     }
 
@@ -392,6 +396,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, WKS
         UserDefaults.standard.object(forKey: name) as? Bool ?? Self.onByDefault.contains(name)
     }
 
+    private var findEvery: TimeInterval {
+        let seconds = UserDefaults.standard.double(forKey: "findSeconds")
+        return seconds > 0 ? seconds : Discovery.usualInterval
+    }
+    private func workspaces(_ s: AppState) -> [PageModel.Workspace] {
+        let used = Set(s.prs.compactMap { Discovery.workspace(ofKey: $0.key) })
+        return used.union(discovery.saved.workspaces ?? []).sorted().map { .init(name: $0, fixed: used.contains($0), limited: discovery.limited.contains($0)) }
+    }
+
     /// Looks for the user's own pull requests and the ones that wait for their review, on every connected server.
     private func find() {
         if finding { findAgain = true; return }
@@ -399,19 +412,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, WKS
         let hosts = mine || reviews ? credentials.hosts.filter { credentials.credential(for: $0) != nil } : []
         let searches = Dictionary(uniqueKeysWithValues: Set(hosts).map { ($0, discovery.search(for: s, host: $0, mine: mine, reviews: reviews)) })
         let services = searches.keys.reduce(into: [String: Service]()) { $0[$1] = service(of: $1, in: s) }
-        nextFind = Date().addingTimeInterval(Discovery.interval(for: Array(searches.values)))
+        let started = Date()
+        nextFind = started.addingTimeInterval(findEvery)
         finding = true
         Task { @MainActor in
             var results: [String: Result<Findings, ServiceError>] = [:]
             for (host, search) in searches {
+                if let until = findPaused[host], until > Date() { results[host] = .failure(.rateLimited(until.timeIntervalSinceNow)); continue }
                 do { results[host] = .success(try await client.discover(services[host] ?? .bitbucket, host: host, search: search)) }
                 catch let error as ServiceError {
                     results[host] = .failure(error)
-                    if case .rateLimited(let wait) = error { nextFind = max(nextFind, Date().addingTimeInterval(wait)) }
+                    if case .rateLimited(let wait) = error { findPaused[host] = Date().addingTimeInterval(wait) }
                 } catch { results[host] = .failure(.offline) }
             }
             finding = false
             let asked = discovery.take(results, services: services, tracked: Set(state().prs.map(\.key)), reviewsOn: reviews)
+            nextFind = started.addingTimeInterval(discovery.interval(for: Array(searches.values), wanted: findEvery))
             if !asked.isEmpty, preference("reviewNotify") { notifier.show(Discovery.events(for: asked)) }
             if mine, preference("addFound") { addFound(discovery.new.map(\.key), groupID: nil) }
             listChanged()
@@ -567,9 +583,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, WKS
             UserDefaults.standard.set(on, forKey: name)
             listChanged()
             if name != "reviewNotify", name != "reviewCount" { find() }
-        case "addRepo":
-            guard let repo = Discovery.repo(in: body["text"] as? String ?? "") else { return toast("That isn't a Bitbucket repository link.") }
-            discovery.addRepo(repo)
+        case "setFindInterval":
+            UserDefaults.standard.set(max(60, body["seconds"] as? Int ?? 0), forKey: "findSeconds")
+            push()
+            find()
+        case "addPlace":
+            guard let place = Discovery.place(in: body["text"] as? String ?? "") else { return toast("That isn't a Bitbucket workspace or repository.") }
+            discovery.add(place)
+            push()
+            find()
+        case "removeWorkspace":
+            discovery.removeWorkspace(id)
             push()
             find()
         case "removeRepo":
